@@ -553,13 +553,7 @@ class OnvifLifecycleTests(unittest.TestCase):
                 try:
                     client.sendall(prefix)
                     sender.start()
-                    try:
-                        self.assertEqual(client.recv(1024), b"")
-                    except ConnectionResetError:
-                        # Closing with unread dripped input may produce RST on
-                        # macOS instead of EOF. Both mean the peer was closed;
-                        # socket.timeout and other errors must still fail.
-                        pass
+                    assert_peer_closed(self, client)
                     self.assertLess(time.monotonic() - started, 0.8)
                 finally:
                     stopped.set()
