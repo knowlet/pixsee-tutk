@@ -1,6 +1,7 @@
 """Media boundaries and real FFmpeg conversion, without camera/network access."""
 
 import io
+import json
 import math
 import os
 import shutil
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
+from cuboai_mpegts import TSMuxer
 from pixsee_media import AACEncoder, MediaClock, PCMTimeline, pcm_input, validate_pcm, _ffmpeg
 
 
@@ -68,6 +70,65 @@ class PixseeMediaTests(unittest.TestCase):
         output.extend(timeline.finish())
         self.assertEqual(b"".join(block for block, _ in output), b"".join(blocks))
         self.assertEqual((timeline.inserted_samples, timeline.trimmed_samples), (0, 0))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "FFmpeg/ffprobe unavailable")
+    def test_long_running_clock_preserves_muxed_aac_and_video_across_pts_wrap(self):
+        # Simulate an already-running clock, then encode a short synthetic scene.
+        # The 23rd 33-bit MPEG PTS wrap is after the camera's signed half-period.
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        frame = subprocess.check_output(
+            [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=25",
+             "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast",
+             "-tune", "zerolatency", "-x264-params", "keyint=1:repeat-headers=1",
+             "-f", "h264", "pipe:1"], timeout=10)
+        wrap = (1 << 33) * 23
+        start = (wrap - 90000) // 90 - 512
+        clock = MediaClock()
+        for timestamp in (0, 1 << 30, start - 1000):
+            clock.feed("video", {"timestamp_ms": timestamp & 0xffffffff})
+        encoder = AACEncoder()
+        audio, video = [], []
+        try:
+            for index in range(32):
+                timestamp = (start + index * 64) & 0xffffffff
+                video.append((frame, clock.feed("video", {"timestamp_ms": timestamp})))
+                audio.extend(encoder.feed(bytes(1024),
+                             clock.feed("audio", {"timestamp_ms": timestamp}, 512)))
+            audio.extend(encoder.finish())
+        finally:
+            encoder.close()
+        self.assertEqual(encoder.samples, 32 * 512)
+        self.assertEqual((encoder.timeline.inserted_samples, encoder.timeline.trimmed_samples), (0, 0))
+        self.assertEqual(len(audio), 17)  # 16 source frames + one priming packet
+        self.assertLess(video[0][1], wrap)
+        self.assertGreater(video[-1][1], wrap)
+
+        # Exercise the actual muxer and an independent demuxer rather than
+        # assuming its 33-bit serialization agrees with the in-memory clock.
+        mux = TSMuxer(codec="h264", audio_codec="aac")
+        stream = bytearray()
+        entries = [("video", data, pts) for data, pts in video]
+        entries += [("audio", data, pts) for data, pts in audio]
+        for kind, data, pts in sorted(entries, key=lambda entry: entry[2]):
+            if kind == "video":
+                stream.extend(mux.mux_au(data, pts, keyframe=True, now_ms=pts / 90))
+            else:
+                stream.extend(mux.mux_audio_au(data, pts, now_ms=pts / 90))
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-f", "mpegts", "-show_packets",
+             "-show_entries", "packet=codec_type,pts", "-of", "json", "pipe:0"],
+            input=stream, capture_output=True, timeout=10, check=True)
+        packets = json.loads(result.stdout)["packets"]
+        vpts = [int(packet["pts"]) for packet in packets if packet["codec_type"] == "video"]
+        apts = [int(packet["pts"]) for packet in packets if packet["codec_type"] == "audio"]
+        # Demuxers may choose different absolute wrap epochs, so compare
+        # cadence and the inter-track offset, not a specific signed epoch.
+        self.assertEqual(len(vpts), 32)
+        self.assertEqual(len(apts), 17)
+        self.assertEqual({b - a for a, b in zip(vpts, vpts[1:])}, {5760})
+        self.assertEqual({b - a for a, b in zip(apts, apts[1:])}, {11520})
+        self.assertEqual((vpts[0] - apts[0]) % (1 << 33), 11520)
 
     def test_pcm_clock_preserves_every_sample_through_timestamp_jitter(self):
         clock = PCMTimeline()
