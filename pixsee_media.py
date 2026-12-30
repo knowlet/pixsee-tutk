@@ -201,7 +201,21 @@ class AACEncoder:
                         break
                     frame = bytes(pending[:length])
                     del pending[:length]
-                    self.frames.put(frame, timeout=5)
+                    # Keep the existing five-second backpressure deadline, but
+                    # do not hold shutdown for that entire period if the queue
+                    # is full and no consumer remains.
+                    deadline = time.monotonic() + 5
+                    while not self.stop.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise queue.Full
+                        try:
+                            self.frames.put(frame, timeout=min(0.05, remaining))
+                            break
+                        except queue.Full:
+                            continue
+                    else:
+                        return
             if pending and not self.stop.is_set():
                 raise RuntimeError("FFmpeg ended with an incomplete AAC frame")
         except (OSError, RuntimeError, queue.Full) as error:
